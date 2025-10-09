@@ -3,81 +3,105 @@ package service
 import (
 	"container/list"
 	"sync"
-	"time"
 )
 
 type (
-	LRUCache interface {
-		Get(key string) (value any, ok bool)
+	CacheStore interface {
+		Get(key string) (any, bool)
 		Put(key string, value any)
-		Delete(key string) bool
+		List() []any
 	}
 
-	lruCache struct {
-		capcity      int
-		store        map[string]entry
-		m            sync.Mutex
-		expiresAfter time.Duration
-		list         *list.List
+	cacheStore struct {
+		capacity int
+		entries  map[string]*list.Element
+		list     *list.List
+		mu       sync.RWMutex
+	}
+
+	elementValue struct {
+		key   string
+		value any
 	}
 )
 
-func NewLruCache(size int, expiration time.Duration) LRUCache {
-	return &lruCache{
-		capcity:      size,
-		store:        make(map[string]entry),
-		expiresAfter: expiration,
-		list:         list.New(),
+func NewCacheStore(capacity int) CacheStore {
+	return &cacheStore{
+		entries:  make(map[string]*list.Element),
+		capacity: capacity,
+		list:     list.New(),
 	}
 }
 
-func (c *lruCache) Get(key string) (any, bool) {
-	c.m.Lock()
-	defer c.m.Unlock()
+func (s *cacheStore) Get(key string) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if entry, exists := c.store[key]; exists {
-		c.list.MoveToFront(entry.node)
+	e, exists := s.entries[key]
+	if !exists {
+		return nil, false
+	}
 
-		return entry.value, true
+	s.list.MoveToFront(e)
+	if ev, ok := e.Value.(elementValue); ok {
+		return ev.value, true
 	}
 
 	return nil, false
 }
 
-func (c *lruCache) Put(key string, value any) {
-	c.m.Lock()
-	defer c.m.Unlock()
+func (s *cacheStore) List() []any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	if entry, exists := c.store[key]; exists {
-		c.list.MoveToFront(entry.node)
+	if s.list.Len() == 0 {
+		return nil
+	}
+
+	element := s.list.Front()
+	results := []any{}
+	if headVal, exists := getElementValue(element); exists {
+		results = append(results, headVal.value)
+	}
+
+	for e := element.Next(); e != nil; e = e.Next() {
+		if eVal, exists := getElementValue(e); exists {
+			results = append(results, eVal.value)
+		}
+
+		element = e
+	}
+
+	return results
+}
+
+func (s *cacheStore) Put(key string, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.entries) >= s.capacity {
+		back := s.list.Back()
+		if back != nil {
+			s.list.Remove(back)
+			if backVal, exists := getElementValue(back); exists {
+				delete(s.entries, backVal.key)
+			}
+		}
+	}
+
+	if e, exists := s.entries[key]; exists {
+		s.list.MoveToFront(e)
+		e.Value = elementValue{key, value}
 		return
 	}
 
-	if c.list.Len() >= c.capcity {
-		lastNode := c.list.Back()
-		if lastNode != nil {
-			c.list.Remove(lastNode)
-		}
-		elem := lastNode.Value.(*list.Element)
-		delete(c.store, elem.Value.(string))
-	}
-
-	n := &list.Element{Value: key}
-	c.list.PushFront(n)
-
-	c.store[key] = entry{
-		value:     value,
-		node:      n,
-		expiresAt: time.Now().Add(c.expiresAfter),
-	}
+	element := s.list.PushFront(elementValue{key, value})
+	s.entries[key] = element
 }
 
-func (c *lruCache) Delete(key string) bool {
-	if e, ok := c.store[key]; ok {
-		delete(c.store, key)
-		c.list.Remove(e.node)
-		return true
+func getElementValue(e *list.Element) (*elementValue, bool) {
+	if ev, ok := e.Value.(elementValue); ok {
+		return &ev, true
 	}
-
-	return false
+	return nil, false
 }
